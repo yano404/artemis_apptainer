@@ -1,0 +1,83 @@
+Bootstrap: {{ BASE_BOOTSTRAP }}
+From: {{ BASE_IMAGE }}
+
+%arguments
+  # Layered on the base Artemis image; Artemis itself is not rebuilt.
+  # See variants/g4.def for building on the published base instead.
+  BASE_BOOTSTRAP=localimage
+  BASE_IMAGE=artemis.sif
+  ACTS_VERSION=48.5.0
+
+%labels
+  Description "Artemis + ROOT (base image) with ACTS {{ ACTS_VERSION }} (Core + Mille)"
+  ACTS_Version {{ ACTS_VERSION }}
+
+%environment
+  export ACTS_HOME=/opt/acts
+  export PATH=$ACTS_HOME/bin:$PATH
+  export LD_LIBRARY_PATH=$ACTS_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  export CMAKE_PREFIX_PATH=$ACTS_HOME${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}
+
+%post
+  set -eux
+  export DEBIAN_FRONTEND=noninteractive
+
+  apt-get update && apt-get install -y --no-install-recommends \
+    curl libeigen3-dev libboost-dev libboost-process-dev gfortran
+  rm -rf /var/lib/apt/lists/*
+
+  BUILDROOT=/opt/build
+  mkdir -p "$BUILDROOT"
+
+  # ---- ACTS (Core + Mille alignment plugin) ----
+  # Mille and Millepede-II (Fortran, hence gfortran) are fetched and built by
+  # ACTS itself; with Boost >= 1.88 (Ubuntu 26.04 ships 1.90) the plugin needs
+  # the compiled Boost.Process library.
+  curl -fsSL "https://github.com/acts-project/acts/archive/refs/tags/v{{ ACTS_VERSION }}.tar.gz" \
+    | tar -xz -C "$BUILDROOT"
+  cmake -S "$BUILDROOT/acts-{{ ACTS_VERSION }}" -B "$BUILDROOT/acts-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/acts \
+    -DACTS_BUILD_PLUGIN_MILLE=ON
+  cmake --build "$BUILDROOT/acts-build" -j"$(nproc)"
+  cmake --install "$BUILDROOT/acts-build"
+
+  # The bundled Mille / Millepede-II install their CMake configs into
+  # /opt/acts/cmake, which find_package() does not search on Linux. The configs
+  # locate the install prefix relative to their own directory, so they cannot
+  # be moved; add forwarding configs where CMAKE_PREFIX_PATH=/opt/acts finds them.
+  for pkg in Mille millepedeII; do
+    mkdir -p "/opt/acts/lib/cmake/${pkg}"
+    for f in "${pkg}Config.cmake" "${pkg}Config-version.cmake"; do
+      echo "include(\"/opt/acts/cmake/${f}\")" > "/opt/acts/lib/cmake/${pkg}/${f}"
+    done
+  done
+
+  # ActsConfig.cmake loads the targets of every installed component, even
+  # unrequested ones, and ActsPluginMille's targets reference Mille2, which
+  # its dependency file does not find. Make it find Mille, so a plain
+  # find_package(Acts) works.
+  printf '\ninclude(CMakeFindDependencyMacro)\nfind_dependency(Mille CONFIG)\n' \
+    >> /opt/acts/lib/cmake/Acts/ActsPluginMilleDependencies.cmake
+
+  rm -rf "$BUILDROOT"
+
+%test
+  set -e
+  test -f /opt/acts/lib/libActsCore.so
+  test -f /opt/acts/lib/libActsPluginMille.so
+  command -v pede
+  # A plain find_package(Acts) must configure (see the Mille note in %post).
+  d=$(mktemp -d)
+  printf 'cmake_minimum_required(VERSION 3.16)\nproject(t CXX)\nfind_package(Acts REQUIRED)\n' > "$d/CMakeLists.txt"
+  cmake -S "$d" -B "$d/b" > /dev/null
+  rm -rf "$d"
+  echo "ACTS Core + Mille found: OK"
+
+%help
+  Artemis + ROOT (base image) with ACTS {{ ACTS_VERSION }}
+  (Core + Mille alignment plugin, Millepede-II `pede`).
+
+  CMake:
+    find_package(Acts REQUIRED COMPONENTS Core PluginMille)
+  Run `apptainer inspect` to see the exact pinned versions.

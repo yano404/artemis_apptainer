@@ -1,41 +1,43 @@
-Bootstrap: docker
-From: rootproject/root:{{ ROOT_TAG }}
+Bootstrap: {{ BASE_BOOTSTRAP }}
+From: {{ BASE_IMAGE }}
 
 %arguments
-  # Defaults reproduce the pinned image. Override any of these at build time, e.g.
+  # Built on the ROOT image from root.def (published as root_apptainer).
+  # Defaults reproduce the pinned image. Override at build time, e.g.
   #   apptainer build --fakeroot \
-  #     --build-arg ROOT_TAG=6.36.00-ubuntu24.04 \
-  #     --build-arg ROOT_VERSION=6.36.00 \
+  #     --build-arg BASE_BOOTSTRAP=localimage --build-arg BASE_IMAGE=root.sif \
   #     --build-arg ARTEMIS_REF=<sha> --build-arg ARTEMIS_DATE=<yyyy-mm-dd> \
   #     artemis.sif artemis.def
-  ROOT_TAG=6.34.00-ubuntu24.04
-  ROOT_VERSION=6.34.00
-  YAML_CPP_VERSION=0.7.0
-  ARTEMIS_REF=966a83f93869254a17263b1db64186d55b15f048
-  ARTEMIS_DATE=2025-10-31
+  # ROOT_VERSION / UBUNTU_VERSION only label the image; keep them in step with
+  # BASE_IMAGE.
+  BASE_BOOTSTRAP=oras
+  BASE_IMAGE=ghcr.io/yano404/root_apptainer:root6.40.04-ubuntu26.04
+  UBUNTU_VERSION=26.04
+  ROOT_VERSION=6.40.04
+  YAML_CPP_VERSION=0.8.0
+  ARTEMIS_REF=c74e24adf90a83227fa3e5c38dc255ddc4aeb785
+  ARTEMIS_DATE=2026-09-18
+  # Artemis hard-codes set(CMAKE_CXX_STANDARD 17) after project(), so
+  # -DCMAKE_CXX_STANDARD cannot override it; %post rewrites that line instead.
+  ARTEMIS_CXX_STANDARD=23
 
 %labels
-  Description "Artemis on ROOT {{ ROOT_VERSION }} / Ubuntu 24.04"
+  Description "Artemis on ROOT {{ ROOT_VERSION }} / Ubuntu {{ UBUNTU_VERSION }}"
   ROOT_Version {{ ROOT_VERSION }}
   Artemis_Commit {{ ARTEMIS_REF }}
   Artemis_Date {{ ARTEMIS_DATE }}
   yaml_cpp_Version {{ YAML_CPP_VERSION }}
 
 %environment
-  # ROOTSYS and PATH come from the base image's Docker ENV, and ROOT's libraries
-  # are on the loader path via /etc/ld.so.conf (/opt/root/lib), so ROOT and
-  # artemis run without any extra setup here. We deliberately do NOT source
-  # $ROOTSYS/bin/thisroot.sh: Apptainer parses %environment with a Go-based shell
-  # that chokes on the zsh-only syntax in thisroot.sh (e.g. `${(%):-%N}`),
-  # printing a parse error on every exec/shell/run.
-
+  # The same settings as Artemis's thisartemis.sh, which is not sourced: it
+  # repeats the PATH / LD_LIBRARY_PATH entries below and prepends a yaml-cpp
+  # "library dir" that Artemis derives as <yaml-cpp cmake dir>/../../, which is
+  # not a library dir with any yaml-cpp install layout (/usr/local/share/ with
+  # 0.7.0, / with 0.8.0). yaml-cpp is found in /usr/local/lib.
   export ARTEMIS_HOME=/opt/artemis
+  export TARTSYS=$ARTEMIS_HOME
   export PATH=$ARTEMIS_HOME/bin:$PATH
   export LD_LIBRARY_PATH=/usr/local/lib:$ARTEMIS_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-
-  if [ -f "$ARTEMIS_HOME/bin/thisartemis.sh" ]; then
-    . "$ARTEMIS_HOME/bin/thisartemis.sh"
-  fi
 
   # Prevent X11 shared memory errors in VNC / remote display environments
   export QT_X11_NO_MITSHM=1
@@ -44,34 +46,39 @@ From: rootproject/root:{{ ROOT_TAG }}
   set -eux
   export DEBIAN_FRONTEND=noninteractive
 
+  # Build tools for yaml-cpp and Artemis (most come with the ROOT image).
   apt-get update && apt-get install -y --no-install-recommends \
-    git ca-certificates pkg-config \
-    cmake ninja-build build-essential \
-    libssl-dev zlib1g-dev libxml2-dev
+    pkg-config ninja-build build-essential
   rm -rf /var/lib/apt/lists/*
 
   BUILDROOT=/opt/build
   mkdir -p "$BUILDROOT"
 
   # ---- yaml-cpp (shared library) ----
+  # 0.8.0 rather than 0.7.0: 0.7.0's installed config leaves YAML_CPP_LIBRARIES
+  # empty, so Artemis's libraries were not linked to yaml-cpp (no DT_NEEDED) and
+  # user code linking them failed with undefined YAML symbols. 0.9.0 does not
+  # build Artemis (ambiguous operator<< from TString).
+  # On Ubuntu 26.04: CMAKE_POLICY_VERSION_MINIMUM because yaml-cpp declares a
+  # CMake minimum below 3.5, which CMake 4 refuses; "-include cstdint" because
+  # it uses uint16_t/uint32_t without including <cstdint>, which gcc 15's
+  # headers no longer pull in indirectly. Both are still needed with 0.8.0.
+  # The release tags are yaml-cpp-<ver> except for 0.8.0, tagged <ver>.
   git clone --branch yaml-cpp-{{ YAML_CPP_VERSION }} --depth 1 \
-    https://github.com/jbeder/yaml-cpp.git "$BUILDROOT/yaml-cpp"
+      https://github.com/jbeder/yaml-cpp.git "$BUILDROOT/yaml-cpp" \
+    || git clone --branch {{ YAML_CPP_VERSION }} --depth 1 \
+      https://github.com/jbeder/yaml-cpp.git "$BUILDROOT/yaml-cpp"
 
   cmake -S "$BUILDROOT/yaml-cpp" -B "$BUILDROOT/yaml-cpp-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr/local \
     -DYAML_BUILD_SHARED_LIBS=ON \
-    -DBUILD_TESTING=OFF
+    -DBUILD_TESTING=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_CXX_FLAGS="-include cstdint"
   cmake --build "$BUILDROOT/yaml-cpp-build" -j"$(nproc)"
   cmake --install "$BUILDROOT/yaml-cpp-build"
   ldconfig
-
-  # Locate the dir actually containing the shared library (lib vs lib64)
-  YAML_LIBDIR=/usr/local/lib
-  for D in /usr/local/lib /usr/local/lib64; do
-    [ -e "$D/libyaml-cpp.so" ] && YAML_LIBDIR="$D" && break
-  done
-  echo "yaml-cpp libdir: $YAML_LIBDIR"
 
   # ---- Artemis (pinned commit) ----
   # Pin is set via the ARTEMIS_REF build-arg (default in %arguments). To bump,
@@ -84,20 +91,17 @@ From: rootproject/root:{{ ROOT_TAG }}
   git -C "$BUILDROOT/artemis" remote add origin https://github.com/artemis-dev/artemis.git
   git -C "$BUILDROOT/artemis" fetch --depth 1 origin "$ARTEMIS_REF"
   git -C "$BUILDROOT/artemis" checkout -q FETCH_HEAD
+  # Build Artemis with the same C++ standard as ROOT (see %arguments).
+  sed -i 's/^set(CMAKE_CXX_STANDARD 17)$/set(CMAKE_CXX_STANDARD {{ ARTEMIS_CXX_STANDARD }})/' \
+    "$BUILDROOT/artemis/CMakeLists.txt"
+  grep -q '^set(CMAKE_CXX_STANDARD {{ ARTEMIS_CXX_STANDARD }})$' "$BUILDROOT/artemis/CMakeLists.txt"
 
-  # --no-as-needed: with the default --as-needed, ld drops the DT_NEEDED entry
-  # for yaml-cpp from libraries that reference it only transitively. This breaks
-  # linking the artemis executable (libcatloop.so uses yaml-cpp, but the exe does
-  # not reference it directly) and, at runtime, plugin loading. Forcing the
-  # explicit -lyaml-cpp with --no-as-needed resolves both. yaml-cpp itself is
-  # found via its /usr/local install (a default CMake prefix), so no
-  # -Dyaml-cpp_DIR / -DCMAKE_PREFIX_PATH hint is needed.
+  # yaml-cpp is found via its /usr/local install (a default CMake prefix). With
+  # 0.8.0 Artemis links its libraries to yaml-cpp itself; the --no-as-needed
+  # -lyaml-cpp linker flags that 0.7.0 needed are not.
   cmake -S "$BUILDROOT/artemis" -B "$BUILDROOT/artemis-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/opt/artemis \
-    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--no-as-needed -L$YAML_LIBDIR -lyaml-cpp -Wl,-rpath,$YAML_LIBDIR" \
-    -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--no-as-needed -L$YAML_LIBDIR -lyaml-cpp -Wl,-rpath,$YAML_LIBDIR" \
-    -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -L$YAML_LIBDIR -lyaml-cpp -Wl,-rpath,$YAML_LIBDIR"
+    -DCMAKE_INSTALL_PREFIX=/opt/artemis
   cmake --build "$BUILDROOT/artemis-build" -j"$(nproc)"
   cmake --install "$BUILDROOT/artemis-build"
 
@@ -111,16 +115,15 @@ From: rootproject/root:{{ ROOT_TAG }}
   exec /bin/bash -l "$@"
 
 %help
-  Artemis (commit {{ ARTEMIS_REF }}, {{ ARTEMIS_DATE }}) + ROOT {{ ROOT_VERSION }} on Ubuntu 24.04
+  Artemis (commit {{ ARTEMIS_REF }}, {{ ARTEMIS_DATE }}) + ROOT {{ ROOT_VERSION }} on Ubuntu {{ UBUNTU_VERSION }}
   Run `apptainer inspect artemis.sif` to see the exact pinned versions.
 
   Build (defaults reproduce the pinned image):
     apptainer build --fakeroot artemis.sif artemis.def
 
-  Build a different ROOT / Artemis without editing this file:
+  Build a different Artemis, or on a locally built ROOT image (root.def):
     apptainer build --fakeroot \
-      --build-arg ROOT_TAG=6.36.00-ubuntu24.04 \
-      --build-arg ROOT_VERSION=6.36.00 \
+      --build-arg BASE_BOOTSTRAP=localimage --build-arg BASE_IMAGE=root.sif \
       --build-arg ARTEMIS_REF=<sha> --build-arg ARTEMIS_DATE=<yyyy-mm-dd> \
       artemis.sif artemis.def
 

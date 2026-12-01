@@ -1,0 +1,85 @@
+Bootstrap: docker
+From: ubuntu:{{ UBUNTU_VERSION }}
+
+%arguments
+  # Unofficial Apptainer packaging of an official ROOT binary release: the same
+  # recipe as ROOT's own Docker images (github.com/root-project/root-docker,
+  # ubuntu2604), with the binary unmodified. Override at build time, e.g.
+  #   apptainer build --fakeroot \
+  #     --build-arg ROOT_VERSION=6.40.02 \
+  #     --build-arg ROOT_BIN=root_v6.40.02.Linux-ubuntu26.04-x86_64-gcc15.2.tar.gz \
+  #     root.sif root.def
+  # ROOT_BIN must be the binary built for UBUNTU_VERSION.
+  UBUNTU_VERSION=26.04
+  ROOT_VERSION=6.40.04
+  ROOT_BIN=root_v6.40.04.Linux-ubuntu26.04-x86_64-gcc15.2.tar.gz
+
+%labels
+  Description "ROOT {{ ROOT_VERSION }} on Ubuntu {{ UBUNTU_VERSION }} (unofficial Apptainer packaging of the official binary {{ ROOT_BIN }})"
+  ROOT_Version {{ ROOT_VERSION }}
+  ROOT_Binary {{ ROOT_BIN }}
+  Ubuntu_Version {{ UBUNTU_VERSION }}
+
+%environment
+  # ROOT: the same settings as ROOT's own Docker images. ROOT's libraries are on
+  # the loader path via /etc/ld.so.conf (/opt/root/lib). We deliberately do NOT
+  # source $ROOTSYS/bin/thisroot.sh: Apptainer parses %environment with a
+  # Go-based shell that chokes on the zsh-only syntax in thisroot.sh (e.g.
+  # `${(%):-%N}`), printing a parse error on every exec/shell/run.
+  export LANG=C.UTF-8
+  export ROOTSYS=/opt/root
+  export PATH=$ROOTSYS/bin:$PATH
+  export PYTHONPATH=$ROOTSYS/lib${PYTHONPATH:+:$PYTHONPATH}
+  export CLING_STANDARD_PCH=none
+
+%post
+  set -eux
+  export DEBIAN_FRONTEND=noninteractive
+
+  # ROOT's runtime/build dependencies: the package list of ROOT's own
+  # ubuntu2604 Docker image (github.com/root-project/root-docker), plus common
+  # build tools (pkg-config, ninja) for code built on top of this image.
+  ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+  apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake curl davix-dev dcap-dev fonts-freefont-ttf g++ gcc \
+    gfortran git libafterimage-dev libcfitsio-dev libfftw3-dev \
+    libfreetype6-dev libftgl-dev libgif-dev libgl2ps-dev libglew-dev \
+    libglu-dev libgraphviz-dev libgsl-dev libjpeg-dev liblz4-dev liblzma-dev \
+    libpcre2-dev libpng-dev libpq-dev libsqlite3-dev libssl-dev libtbb-dev \
+    libtiff-dev libunuran-dev libx11-dev libxext-dev libxft-dev libxml2-dev \
+    libxpm-dev libxxhash-dev libvdt-dev libz-dev libzstd-dev locales make \
+    nlohmann-json3-dev protobuf-compiler python3-dev python3-numpy \
+    python-is-python3 xrootd-plugins \
+    pkg-config ninja-build build-essential
+  rm -rf /var/lib/apt/lists/*
+
+  # ---- ROOT (official binary release) ----
+  # The same tarball is attached to ROOT's GitHub release (served from a CDN,
+  # much faster and steadier than root.cern); root.cern is the fallback.
+  # Download to a file so an interrupted transfer can resume (-C -). Not under
+  # /tmp: Apptainer builds share the host's /tmp, so parallel builds collide.
+  ROOT_GIT_TAG="v$(echo '{{ ROOT_VERSION }}' | tr . -)"
+  curl -fsSL --retry 5 --retry-all-errors -C - -o /opt/root.tar.gz \
+      "https://github.com/root-project/root/releases/download/${ROOT_GIT_TAG}/{{ ROOT_BIN }}" \
+    || { rm -f /opt/root.tar.gz
+         curl -fsSL --retry 5 --retry-all-errors -C - -o /opt/root.tar.gz \
+           "https://root.cern/download/{{ ROOT_BIN }}"; }
+  tar -xzf /opt/root.tar.gz -C /opt
+  rm -f /opt/root.tar.gz
+  echo /opt/root/lib > /etc/ld.so.conf.d/root.conf
+  ldconfig
+  /opt/root/bin/root-config --version
+
+%test
+  root-config --version
+  root -b -q -e 'TH1D h("h","",10,0,1); h.FillRandom("gaus",100); return h.GetEntries()==100 ? 0 : 1;'
+  echo "ROOT found: OK"
+
+%runscript
+  exec root "$@"
+
+%help
+  ROOT {{ ROOT_VERSION }} on Ubuntu {{ UBUNTU_VERSION }}.
+  Unofficial Apptainer packaging of the official ROOT binary release
+  {{ ROOT_BIN }} (from ROOT's GitHub release / https://root.cern/download/),
+  built with the same recipe as ROOT's own Docker images.

@@ -1,34 +1,34 @@
-Bootstrap: docker
-From: rootproject/root:{{ ROOT_TAG }}
+Bootstrap: {{ BASE_BOOTSTRAP }}
+From: {{ BASE_IMAGE }}
 
 %arguments
-  # Defaults reproduce the pinned image. Override any of these at build time, e.g.
+  # Built on the ROOT image from root.def (published as root_apptainer).
+  # Defaults reproduce the pinned image. Override at build time, e.g.
   #   apptainer build --fakeroot \
-  #     --build-arg ROOT_TAG=6.36.00-ubuntu24.04 \
-  #     --build-arg ROOT_VERSION=6.36.00 \
+  #     --build-arg BASE_BOOTSTRAP=localimage --build-arg BASE_IMAGE=root.sif \
   #     --build-arg ARTEMIS_REF=<sha> --build-arg ARTEMIS_DATE=<yyyy-mm-dd> \
   #     artemis.sif artemis.def
-  ROOT_TAG=6.34.00-ubuntu24.04
-  ROOT_VERSION=6.34.00
+  # ROOT_VERSION / UBUNTU_VERSION only label the image; keep them in step with
+  # BASE_IMAGE.
+  BASE_BOOTSTRAP=oras
+  BASE_IMAGE=ghcr.io/yano404/root_apptainer:root6.40.04-ubuntu26.04
+  UBUNTU_VERSION=26.04
+  ROOT_VERSION=6.40.04
   YAML_CPP_VERSION=0.7.0
-  ARTEMIS_REF=966a83f93869254a17263b1db64186d55b15f048
-  ARTEMIS_DATE=2025-10-31
+  ARTEMIS_REF=c74e24adf90a83227fa3e5c38dc255ddc4aeb785
+  ARTEMIS_DATE=2026-09-18
+  # Artemis hard-codes set(CMAKE_CXX_STANDARD 17) after project(), so
+  # -DCMAKE_CXX_STANDARD cannot override it; %post rewrites that line instead.
+  ARTEMIS_CXX_STANDARD=23
 
 %labels
-  Description "Artemis on ROOT {{ ROOT_VERSION }} / Ubuntu 24.04"
+  Description "Artemis on ROOT {{ ROOT_VERSION }} / Ubuntu {{ UBUNTU_VERSION }}"
   ROOT_Version {{ ROOT_VERSION }}
   Artemis_Commit {{ ARTEMIS_REF }}
   Artemis_Date {{ ARTEMIS_DATE }}
   yaml_cpp_Version {{ YAML_CPP_VERSION }}
 
 %environment
-  # ROOTSYS and PATH come from the base image's Docker ENV, and ROOT's libraries
-  # are on the loader path via /etc/ld.so.conf (/opt/root/lib), so ROOT and
-  # artemis run without any extra setup here. We deliberately do NOT source
-  # $ROOTSYS/bin/thisroot.sh: Apptainer parses %environment with a Go-based shell
-  # that chokes on the zsh-only syntax in thisroot.sh (e.g. `${(%):-%N}`),
-  # printing a parse error on every exec/shell/run.
-
   export ARTEMIS_HOME=/opt/artemis
   export PATH=$ARTEMIS_HOME/bin:$PATH
   export LD_LIBRARY_PATH=/usr/local/lib:$ARTEMIS_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
@@ -44,16 +44,20 @@ From: rootproject/root:{{ ROOT_TAG }}
   set -eux
   export DEBIAN_FRONTEND=noninteractive
 
+  # Build tools for yaml-cpp and Artemis (most come with the ROOT image).
   apt-get update && apt-get install -y --no-install-recommends \
-    git ca-certificates pkg-config \
-    cmake ninja-build build-essential \
-    libssl-dev zlib1g-dev libxml2-dev
+    pkg-config ninja-build build-essential
   rm -rf /var/lib/apt/lists/*
 
   BUILDROOT=/opt/build
   mkdir -p "$BUILDROOT"
 
   # ---- yaml-cpp (shared library) ----
+  # 0.9.0 does not build Artemis (ambiguous operator<< from TString).
+  # On Ubuntu 26.04: CMAKE_POLICY_VERSION_MINIMUM because yaml-cpp declares a
+  # CMake minimum below 3.5, which CMake 4 refuses; "-include cstdint" because
+  # it uses uint16_t/uint32_t without including <cstdint>, which gcc 15's
+  # headers no longer pull in indirectly.
   git clone --branch yaml-cpp-{{ YAML_CPP_VERSION }} --depth 1 \
     https://github.com/jbeder/yaml-cpp.git "$BUILDROOT/yaml-cpp"
 
@@ -61,7 +65,9 @@ From: rootproject/root:{{ ROOT_TAG }}
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr/local \
     -DYAML_BUILD_SHARED_LIBS=ON \
-    -DBUILD_TESTING=OFF
+    -DBUILD_TESTING=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_CXX_FLAGS="-include cstdint"
   cmake --build "$BUILDROOT/yaml-cpp-build" -j"$(nproc)"
   cmake --install "$BUILDROOT/yaml-cpp-build"
   ldconfig
@@ -84,6 +90,11 @@ From: rootproject/root:{{ ROOT_TAG }}
   git -C "$BUILDROOT/artemis" remote add origin https://github.com/artemis-dev/artemis.git
   git -C "$BUILDROOT/artemis" fetch --depth 1 origin "$ARTEMIS_REF"
   git -C "$BUILDROOT/artemis" checkout -q FETCH_HEAD
+  # Build Artemis with the same C++ standard as ROOT (see %arguments).
+  sed -i 's/^set(CMAKE_CXX_STANDARD 17)$/set(CMAKE_CXX_STANDARD {{ ARTEMIS_CXX_STANDARD }})/' \
+    "$BUILDROOT/artemis/CMakeLists.txt"
+  grep -q '^set(CMAKE_CXX_STANDARD {{ ARTEMIS_CXX_STANDARD }})$' "$BUILDROOT/artemis/CMakeLists.txt"
+
 
   # --no-as-needed: with the default --as-needed, ld drops the DT_NEEDED entry
   # for yaml-cpp from libraries that reference it only transitively. This breaks
@@ -111,16 +122,15 @@ From: rootproject/root:{{ ROOT_TAG }}
   exec /bin/bash -l "$@"
 
 %help
-  Artemis (commit {{ ARTEMIS_REF }}, {{ ARTEMIS_DATE }}) + ROOT {{ ROOT_VERSION }} on Ubuntu 24.04
+  Artemis (commit {{ ARTEMIS_REF }}, {{ ARTEMIS_DATE }}) + ROOT {{ ROOT_VERSION }} on Ubuntu {{ UBUNTU_VERSION }}
   Run `apptainer inspect artemis.sif` to see the exact pinned versions.
 
   Build (defaults reproduce the pinned image):
     apptainer build --fakeroot artemis.sif artemis.def
 
-  Build a different ROOT / Artemis without editing this file:
+  Build a different Artemis, or on a locally built ROOT image (root.def):
     apptainer build --fakeroot \
-      --build-arg ROOT_TAG=6.36.00-ubuntu24.04 \
-      --build-arg ROOT_VERSION=6.36.00 \
+      --build-arg BASE_BOOTSTRAP=localimage --build-arg BASE_IMAGE=root.sif \
       --build-arg ARTEMIS_REF=<sha> --build-arg ARTEMIS_DATE=<yyyy-mm-dd> \
       artemis.sif artemis.def
 

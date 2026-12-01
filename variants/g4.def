@@ -1,0 +1,63 @@
+Bootstrap: {{ BASE_BOOTSTRAP }}
+From: {{ BASE_IMAGE }}
+
+%arguments
+  # Layered on the base Artemis image; Artemis itself is not rebuilt.
+  # Defaults build on a base image built from artemis.def in the current
+  # directory. To build on the published base instead:
+  #   apptainer build --fakeroot \
+  #     --build-arg BASE_BOOTSTRAP=oras \
+  #     --build-arg BASE_IMAGE=ghcr.io/yano404/artemis_apptainer:<tag> \
+  #     artemis-g4.sif variants/g4.def
+  BASE_BOOTSTRAP=localimage
+  BASE_IMAGE=artemis.sif
+  GEANT4_VERSION=11.4.3
+
+%labels
+  Description "Artemis + ROOT (base image) with Geant4 {{ GEANT4_VERSION }}"
+  Geant4_Version {{ GEANT4_VERSION }}
+
+%environment
+  # Geant4 finds its datasets through the install paths compiled into it, so
+  # only the tool and library paths are set here; geant4.sh is not sourced.
+  export GEANT4_HOME=/opt/geant4
+  export PATH=$GEANT4_HOME/bin:$PATH
+  export LD_LIBRARY_PATH=$GEANT4_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  export CMAKE_PREFIX_PATH=$GEANT4_HOME${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}
+
+%post
+  set -eux
+  export DEBIAN_FRONTEND=noninteractive
+
+  apt-get update && apt-get install -y --no-install-recommends \
+    curl libxerces-c-dev libexpat1-dev
+  rm -rf /var/lib/apt/lists/*
+
+  BUILDROOT=/opt/build
+  mkdir -p "$BUILDROOT"
+
+  # ---- Geant4 (multithreaded, GDML, all datasets, no visualisation) ----
+  curl -fsSL "https://github.com/Geant4/geant4/archive/refs/tags/v{{ GEANT4_VERSION }}.tar.gz" \
+    | tar -xz -C "$BUILDROOT"
+  cmake -S "$BUILDROOT/geant4-{{ GEANT4_VERSION }}" -B "$BUILDROOT/geant4-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/geant4 \
+    -DGEANT4_BUILD_MULTITHREADED=ON \
+    -DGEANT4_USE_GDML=ON \
+    -DGEANT4_USE_SYSTEM_EXPAT=ON \
+    -DGEANT4_INSTALL_DATA=ON
+  cmake --build "$BUILDROOT/geant4-build" -j"$(nproc)"
+  cmake --install "$BUILDROOT/geant4-build"
+
+  rm -rf "$BUILDROOT"
+
+%test
+  test -x /opt/geant4/bin/geant4-config
+  geant4-config --version
+  geant4-config --check-datasets
+  echo "Geant4 found: OK"
+
+%help
+  Artemis + ROOT (base image) with Geant4 {{ GEANT4_VERSION }}
+  (multithreaded, GDML, all datasets installed, no visualisation).
+  Run `apptainer inspect` to see the exact pinned versions.

@@ -1,13 +1,30 @@
-name: Build and publish image
+name: Build and publish images
+
+# One git tag publishes one image family; the git tag is also the image tag.
+#
+#   root6.40.04-ubuntu26.04                                 -> root_apptainer
+#   root6.40.04-artemis2026.09.18-c74e24a                   -> artemis_apptainer
+#                                                              + every variant
+#   root6.40.04-artemis2026.09.18-c74e24a-acts48.5.0        -> artemis-acts_apptainer only
+#   root6.40.04-artemis2026.09.18-c74e24a-g4.11.4.3         -> artemis-g4_apptainer only
+#
+# Bases come from ghcr: Artemis is built on the published root_apptainer image,
+# and variants on the published artemis_apptainer image. Each job first checks
+# that build.sh, reading the def files of the tagged commit, derives exactly
+# this tag, so an image is never published under a tag its defs do not match.
+#
+# Every Artemis image also gets the series tag root<ROOT_VERSION> and latest;
+# root_apptainer also gets latest.
 
 on:
   push:
     tags:
-      - 'root*'
+      - 'root*-ubuntu*'
+      - 'root*-artemis*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to build and publish (e.g. root6.34.00-artemis2025.10.31-966a83f)'
+        description: 'Existing git tag to build and publish (e.g. root6.40.04-artemis2026.09.18-c74e24a)'
         required: true
 
 permissions:
@@ -15,63 +32,184 @@ permissions:
   packages: write
 
 jobs:
-  build-and-publish:
+  plan:
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      kind: ${{ steps.plan.outputs.kind }}
+      series: ${{ steps.plan.outputs.series }}
+      base_tag: ${{ steps.plan.outputs.base_tag }}
+      variants: ${{ steps.plan.outputs.variants }}
+      registry: ${{ steps.plan.outputs.registry }}
     steps:
-      - name: Resolve git tag
-        id: ref
+      - name: Classify the tag
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = workflow_dispatch ]; then TAG="$INPUT_TAG"; else TAG="$GITHUB_REF_NAME"; fi
+          V='[0-9]+(\.[0-9]+)*'
+          BASE_RE="root(${V})-artemis[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}"
+          if [[ "$TAG" =~ ^root(${V})-ubuntu${V}$ ]]; then
+            KIND=root; SERIES=""; BASE_TAG=""; VARIANTS='[]'
+          elif [[ "$TAG" =~ ^${BASE_RE}$ ]]; then
+            KIND=artemis; SERIES="root${BASH_REMATCH[1]}"; BASE_TAG="$TAG"; VARIANTS='["acts","g4"]'
+          elif [[ "$TAG" =~ ^(${BASE_RE})-acts${V}$ ]]; then
+            KIND=variant; SERIES="root${BASH_REMATCH[2]}"; BASE_TAG="${BASH_REMATCH[1]}"; VARIANTS='["acts"]'
+          elif [[ "$TAG" =~ ^(${BASE_RE})-g4\.${V}$ ]]; then
+            KIND=variant; SERIES="root${BASH_REMATCH[2]}"; BASE_TAG="${BASH_REMATCH[1]}"; VARIANTS='["g4"]'
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "::error::Tag '${TAG}' matches none of the image tag forms"
+            exit 1
           fi
+          {
+            echo "tag=${TAG}"
+            echo "kind=${KIND}"
+            echo "series=${SERIES}"
+            echo "base_tag=${BASE_TAG}"
+            echo "variants=${VARIANTS}"
+            echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Checkout the tagged revision
-        uses: actions/checkout@v4
+  root:
+    needs: plan
+    if: needs.plan.outputs.kind == 'root'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      IMAGE: ${{ needs.plan.outputs.registry }}/root_apptainer
+    steps:
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.ref.outputs.tag }}
+          ref: ${{ needs.plan.outputs.tag }}
 
-      - name: Set up Apptainer
-        uses: eWaterCycle/setup-apptainer@v2
+      - uses: eWaterCycle/setup-apptainer@v2
 
-      - name: Build image
+      - name: Check the tag against the def files
         run: |
-          APPTAINER="$(command -v apptainer)"
-          sudo "$APPTAINER" build artemis.sif artemis.def
-          sudo chown "$(id -u):$(id -g)" artemis.sif
+          DERIVED="$(./build.sh --print-tag root | awk '{ print $2 }')"
+          [ "$DERIVED" = "$TAG" ] \
+            || { echo "::error::root.def gives '${DERIVED}', not '${TAG}'"; exit 1; }
 
-      - name: Compute image tags
-        id: tags
-        run: |
-          GIT_TAG='${{ steps.ref.outputs.tag }}'
-          SERIES="${GIT_TAG%%-artemis*}"   # e.g. root6.34.00
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "image=${IMAGE}"       >> "$GITHUB_OUTPUT"
-          echo "immutable=${GIT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "series=${SERIES}"     >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: ./build.sh --sudo -d out root
 
       - name: Log in to ghcr.io
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" \
-            | apptainer registry login --username "${{ github.actor }}" --password-stdin oras://ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | apptainer registry login --username "$GITHUB_ACTOR" --password-stdin oras://ghcr.io
 
-      - name: Push image (immutable + series + latest)
+      - name: Push
         run: |
-          IMAGE='${{ steps.tags.outputs.image }}'
-          apptainer push artemis.sif "oras://${IMAGE}:${{ steps.tags.outputs.immutable }}"
-          apptainer push artemis.sif "oras://${IMAGE}:${{ steps.tags.outputs.series }}"
-          apptainer push artemis.sif "oras://${IMAGE}:latest"
+          for t in "$TAG" latest; do
+            apptainer push "out/${TAG}.sif" "oras://${IMAGE}:${t}"
+            echo "- \`${IMAGE}:${t}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
 
-      - name: Summary
+  base:
+    needs: plan
+    if: needs.plan.outputs.kind == 'artemis'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      SERIES: ${{ needs.plan.outputs.series }}
+      IMAGE: ${{ needs.plan.outputs.registry }}/artemis_apptainer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - uses: eWaterCycle/setup-apptainer@v2
+
+      - name: Check the tag against the def files
         run: |
-          IMAGE='${{ steps.tags.outputs.image }}'
-          {
-            echo "### Published image tags"
-            echo ""
-            echo "- \`${IMAGE}:${{ steps.tags.outputs.immutable }}\`"
-            echo "- \`${IMAGE}:${{ steps.tags.outputs.series }}\`"
-            echo "- \`${IMAGE}:latest\`"
-            echo ""
-            echo "Pull with: \`apptainer pull oras://${IMAGE}:${{ steps.tags.outputs.immutable }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          DERIVED="$(./build.sh --print-tag artemis | awk '{ print $2 }')"
+          [ "$DERIVED" = "$TAG" ] \
+            || { echo "::error::artemis.def gives '${DERIVED}', not '${TAG}'"; exit 1; }
+
+      # The build pulls the ROOT base image as root (sudo), which has its own
+      # registry credentials, so log in for both users.
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | apptainer registry login --username "$GITHUB_ACTOR" --password-stdin oras://ghcr.io
+          echo "$TOKEN" | sudo "$(command -v apptainer)" registry login --username "$GITHUB_ACTOR" --password-stdin oras://ghcr.io
+
+      - name: Build
+        run: ./build.sh --sudo -d out artemis
+
+      - name: Push
+        run: |
+          for t in "$TAG" "$SERIES" latest; do
+            apptainer push "out/artemis-${TAG}.sif" "oras://${IMAGE}:${t}"
+            echo "- \`${IMAGE}:${t}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  variant:
+    needs: [plan, base]
+    # Runs after base when a base tag was pushed, or alone (base skipped) when
+    # a variant tag was pushed.
+    if: >-
+      always() && needs.plan.result == 'success'
+      && needs.plan.outputs.variants != '[]'
+      && (needs.base.result == 'success' || needs.base.result == 'skipped')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.plan.outputs.variants) }}
+    env:
+      KIND: ${{ needs.plan.outputs.kind }}
+      PUSHED_TAG: ${{ needs.plan.outputs.tag }}
+      BASE_TAG: ${{ needs.plan.outputs.base_tag }}
+      SERIES: ${{ needs.plan.outputs.series }}
+      VARIANT: ${{ matrix.variant }}
+      BASE_IMAGE: ${{ needs.plan.outputs.registry }}/artemis_apptainer
+      IMAGE: ${{ needs.plan.outputs.registry }}/artemis-${{ matrix.variant }}_apptainer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
+
+      - uses: eWaterCycle/setup-apptainer@v2
+
+      - name: Check the tag against the def files
+        run: |
+          TAG="$(./build.sh --print-tag "$VARIANT" | awk '{ print $2 }')"
+          case "$TAG" in
+            "${BASE_TAG}-"*) ;;
+            *) echo "::error::the defs give '${TAG}', not a variant of '${BASE_TAG}'"; exit 1 ;;
+          esac
+          if [ "$KIND" = variant ] && [ "$TAG" != "$PUSHED_TAG" ]; then
+            echo "::error::variants/${VARIANT}.def gives '${TAG}', not '${PUSHED_TAG}'"
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+
+      # Geant4 with all its datasets needs more room than a runner has free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | apptainer registry login --username "$GITHUB_ACTOR" --password-stdin oras://ghcr.io
+
+      - name: Pull the base image
+        run: |
+          mkdir -p out
+          apptainer pull "out/artemis-${BASE_TAG}.sif" "oras://${BASE_IMAGE}:${BASE_TAG}"
+
+      - name: Build
+        run: ./build.sh --sudo -d out "$VARIANT"
+
+      - name: Push
+        run: |
+          for t in "$TAG" "$SERIES" latest; do
+            apptainer push "out/artemis-${VARIANT}-${TAG}.sif" "oras://${IMAGE}:${t}"
+            echo "- \`${IMAGE}:${t}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
